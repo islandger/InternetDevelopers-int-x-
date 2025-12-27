@@ -38,6 +38,12 @@ public class WorkflowNode {
     private String prompt;
     private String llmOutputKey;
     private java.util.List<Long> pluginIds;
+    // direct model selection (bypassing agent)
+    private String modelProvider;
+    private String modelName;
+    private Double modelTemperature;
+    private Integer modelMaxTokens;
+    private Double modelTopP;
 
     // knowledgeRetrieval
     private String queryTemplate;
@@ -61,6 +67,11 @@ public class WorkflowNode {
     private String textToImagePrompt;
     private Long textToImageAgentId;
     private String textToImageOutputKey;
+    // direct model selection for textToImage (bypassing agent)
+    private String textToImageModelProvider;
+    private String textToImageModelName;
+    private Integer textToImageWidth;
+    private Integer textToImageHeight;
 
     // intelligentForm
     private String intelligentFormFormId;

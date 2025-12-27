@@ -261,6 +261,7 @@
                 <div v-else-if="node.type === 'loopNodeState'" class="node-summary">
                   <div class="node-summary-line">变量：{{ node.loopIterationVar || 'item' }}</div>
                   <div class="node-summary-line">输出：{{ node.loopOutputKey || 'loopResults' }}</div>
+                  <div class="node-summary-line">说明：连接两个节点形成循环路径</div>
                 </div>
                 <div v-else-if="node.type === 'parallelNodeState'" class="node-summary">
                   <div class="node-summary-line">任务数：{{ parallelTaskCount(node) }}</div>
@@ -330,28 +331,29 @@
 
               <!-- Node-level debug status (last run) -->
               <div v-if="debugHasRun" class="node-debug" @pointerdown.stop>
-                <template v-if="traceByNodeId[node.id]">
+                <template v-if="traceByNodeId[node.id] && traceByNodeId[node.id].length > 0">
                   <details class="node-debug-details" :open="node.id === selectedNodeId">
                     <summary class="node-debug-summary" @pointerdown.stop>
                       <div class="node-debug-left">
                         <span
                           :class="[
                             'node-debug-icon',
-                            traceByNodeId[node.id].status === 'success'
+                            traceByNodeId[node.id].at(-1).status === 'success'
                               ? 'is-success'
-                              : traceByNodeId[node.id].status === 'error'
+                              : traceByNodeId[node.id].at(-1).status === 'error'
                                 ? 'is-error'
                                 : 'is-unknown'
                           ]"
                           aria-hidden="true"
                         >
-                          {{ traceByNodeId[node.id].status === 'success' ? '✓' : traceByNodeId[node.id].status === 'error' ? '!' : '·' }}
+                          {{ traceByNodeId[node.id].at(-1).status === 'success' ? '✓' : traceByNodeId[node.id].at(-1).status === 'error' ? '!' : '·' }}
                         </span>
                         <span class="node-debug-title">
-                          {{ traceByNodeId[node.id].status === 'success' ? '运行成功' : traceByNodeId[node.id].status === 'error' ? '运行失败' : '运行状态' }}
+                          {{ traceByNodeId[node.id].at(-1).status === 'success' ? '运行成功' : traceByNodeId[node.id].at(-1).status === 'error' ? '运行失败' : '运行状态' }}
+                          <span class="node-debug-count">(执行 {{ traceByNodeId[node.id].length }} 次)</span>
                         </span>
-                        <span v-if="traceByNodeId[node.id].startedAt != null && traceByNodeId[node.id].finishedAt != null" class="node-debug-time">
-                          {{ formatDurationSeconds(traceByNodeId[node.id]) }}
+                        <span v-if="traceByNodeId[node.id].at(-1).startedAt != null && traceByNodeId[node.id].at(-1).finishedAt != null" class="node-debug-time">
+                          {{ formatDurationSeconds(traceByNodeId[node.id].at(-1)) }}
                         </span>
                       </div>
                       <div class="node-debug-right">
@@ -360,19 +362,19 @@
                     </summary>
 
                     <div class="node-debug-body">
-                      <div v-if="traceByNodeId[node.id].error" class="node-debug-error">
-                        {{ traceByNodeId[node.id].error }}
+                      <div v-if="traceByNodeId[node.id].at(-1).error" class="node-debug-error">
+                        {{ traceByNodeId[node.id].at(-1).error }}
                       </div>
 
-                      <div class="node-debug-label">Output</div>
-                      <div v-if="node.type === 'textToImageNodeState' && traceByNodeId[node.id].output && traceByNodeId[node.id].output.url" class="node-debug-image-preview">
-                        <img :src="traceByNodeId[node.id].output.url" alt="Generated Image" @error="handleImageError" />
+                      <div class="node-debug-label">最新输出</div>
+                      <div v-if="node.type === 'textToImageNodeState' && traceByNodeId[node.id].at(-1).output && traceByNodeId[node.id].at(-1).output.url" class="node-debug-image-preview">
+                        <img :src="traceByNodeId[node.id].at(-1).output.url" alt="Generated Image" @error="handleImageError" />
                         <div class="node-debug-image-actions">
-                          <el-button size="small" type="primary" @click="openImage(traceByNodeId[node.id].output.url)">打开图片</el-button>
-                          <el-button size="small" @click="copyImageUrl(traceByNodeId[node.id].output.url)">复制URL</el-button>
+                          <el-button size="small" type="primary" @click="openImage(traceByNodeId[node.id].at(-1).output.url)">打开图片</el-button>
+                          <el-button size="small" @click="copyImageUrl(traceByNodeId[node.id].at(-1).output.url)">复制URL</el-button>
                         </div>
                       </div>
-                      <pre v-else class="node-debug-pre">{{ prettyJson(traceByNodeId[node.id].output) }}</pre>
+                      <pre v-else class="node-debug-pre">{{ prettyJson(traceByNodeId[node.id].at(-1).output) }}</pre>
                     </div>
                   </details>
                 </template>
@@ -435,7 +437,16 @@
                     </div>
                   </div>
                 </div>
-                <el-form-item label="智能体(Agent)">
+                <div class="model-selection-section">
+                  <div class="section-title">调用方式选择</div>
+                  <el-radio-group v-model="modelSelectionMode" @change="onModelSelectionModeChange">
+                    <el-radio-button label="agent">通过智能体调用</el-radio-button>
+                    <el-radio-button label="direct">直接调用大模型</el-radio-button>
+                  </el-radio-group>
+                </div>
+
+                <!-- Agent Selection -->
+                <el-form-item v-if="modelSelectionMode === 'agent'" label="智能体(Agent)">
                   <el-select v-model="selectedNode.llmAgentId" placeholder="请选择智能体" style="width: 100%" clearable filterable>
                     <el-option
                       v-for="agent in availableAgents"
@@ -451,6 +462,64 @@
                   </el-select>
                   <div class="form-hint">选择用于大模型调用的智能体</div>
                 </el-form-item>
+
+                <!-- Direct Model Selection -->
+                <div v-if="modelSelectionMode === 'direct'" class="direct-model-section">
+                  <el-form-item label="模型提供商">
+                    <el-select v-model="selectedNode.modelProvider" placeholder="请选择模型提供商" style="width: 100%" clearable>
+                      <el-option label="qwen" value="qwen" />
+                    </el-select>
+                  </el-form-item>
+                  
+                  <el-form-item label="模型名称">
+                    <el-select v-model="selectedNode.modelName" placeholder="请选择模型名称" style="width: 100%" clearable>
+                      <el-option label="qwen-max-latest" value="qwen-max-latest" />
+                      <el-option label="qwen-plus" value="qwen-plus" />
+                      <el-option label="qwen-turbo" value="qwen-turbo" />
+                      
+                      
+                      
+                      
+                    </el-select>
+                  </el-form-item>
+                  
+                  <el-collapse v-model="activeCollapse">
+                    <el-collapse-item title="高级参数" name="advanced">
+                      <el-form-item label="温度 (Temperature)">
+                        <el-slider
+                          v-model="selectedNode.modelTemperature"
+                          :min="0"
+                          :max="2"
+                          :step="0.1"
+                          :format-tooltip="(val: number) => val.toFixed(1)"
+                        />
+                        <div class="form-hint">控制输出的随机性，值越高越随机</div>
+                      </el-form-item>
+                      
+                      <el-form-item label="最大令牌数 (Max Tokens)">
+                        <el-input-number
+                          v-model="selectedNode.modelMaxTokens"
+                          :min="1"
+                          :max="32768"
+                          :step="100"
+                          style="width: 100%"
+                        />
+                        <div class="form-hint">控制生成文本的最大长度</div>
+                      </el-form-item>
+                      
+                      <el-form-item label="Top P">
+                        <el-slider
+                          v-model="selectedNode.modelTopP"
+                          :min="0"
+                          :max="1"
+                          :step="0.01"
+                          :format-tooltip="(val: number) => val.toFixed(2)"
+                        />
+                        <div class="form-hint">控制核采样的概率阈值</div>
+                      </el-form-item>
+                    </el-collapse-item>
+                  </el-collapse>
+                </div>
                 <el-form-item label="Prompt">
                   <el-input
                     v-model="selectedNode.prompt"
@@ -1050,7 +1119,16 @@ return {
                   <el-input v-model="selectedNode.textToImagePrompt" type="textarea" :rows="3" placeholder="请输入提示词，如 {{inputs.prompt}}" />
                   <div class="form-hint">支持变量引用，如 <code>&lbrace;&lbrace;inputs.prompt&rbrace;&rbrace;</code> 或 <code>&lbrace;&lbrace;vars.text&rbrace;&rbrace;</code></div>
                 </el-form-item>
-                <el-form-item label="智能体(Agent)">
+                <div class="model-selection-section">
+                  <div class="section-title">调用方式选择</div>
+                  <el-radio-group v-model="textToImageModelSelectionMode" @change="onTextToImageModelSelectionModeChange">
+                    <el-radio-button label="agent">通过智能体调用</el-radio-button>
+                    <el-radio-button label="direct">直接调用大模型</el-radio-button>
+                  </el-radio-group>
+                </div>
+
+                <!-- 智能体选择（agent模式） -->
+                <el-form-item v-if="textToImageModelSelectionMode === 'agent'" label="智能体(Agent)">
                   <el-select v-model="selectedNode.textToImageAgentId" placeholder="请选择智能体" style="width: 100%" clearable filterable>
                     <el-option
                       v-for="agent in availableAgents"
@@ -1066,6 +1144,40 @@ return {
                   </el-select>
                   <div class="form-hint">选择用于文本转图片的智能体</div>
                 </el-form-item>
+
+                <!-- 直接模型选择（direct模式） -->
+                <div v-if="textToImageModelSelectionMode === 'direct'" class="direct-model-section">
+                  <el-form-item label="模型提供商">
+                    <el-select v-model="selectedNode.textToImageModelProvider" placeholder="请选择模型提供商">
+                      <el-option label="dashscope" value="dashscope" />
+                    </el-select>
+                  </el-form-item>
+                  <el-form-item label="模型名称">
+                    <el-select v-model="selectedNode.textToImageModelName" placeholder="请选择模型名称">
+                      <template v-if="selectedNode.textToImageModelProvider === 'dashscope'">
+                        <el-option label="wanx-v1" value="wanx-v1" />
+                        <el-option label="wanx-v2" value="wanx-v2" />
+                        <el-option label="wanx-v3" value="wanx-v3" />
+                      </template>
+                    </el-select>
+                  </el-form-item>
+                  <div class="image-size-section">
+                    <el-row :gutter="20">
+                      <el-col :span="12">
+                        <el-form-item label="宽度 (Width)">
+                          <el-input-number v-model="selectedNode.textToImageWidth" :min="256" :max="4096" :step="128" style="width: 100%" />
+                          <div class="form-hint">图片宽度，单位像素</div>
+                        </el-form-item>
+                      </el-col>
+                      <el-col :span="12">
+                        <el-form-item label="高度 (Height)">
+                          <el-input-number v-model="selectedNode.textToImageHeight" :min="256" :max="4096" :step="128" style="width: 100%" />
+                          <div class="form-hint">图片高度，单位像素</div>
+                        </el-form-item>
+                      </el-col>
+                    </el-row>
+                  </div>
+                </div>
                 <el-form-item label="输出变量">
                   <el-input v-model="selectedNode.textToImageOutputKey" placeholder="imageUrl" />
                   <div class="form-hint">生成图片URL的存储变量名</div>
@@ -1635,7 +1747,7 @@ return {
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElCollapse, ElCollapseItem } from 'element-plus'
 import { ArrowLeft, Delete, Plus } from '@element-plus/icons-vue'
@@ -1663,6 +1775,17 @@ const inspectorMode = ref<'node' | 'debug'>('node')
 const availablePlugins = ref<Plugin[]>([])
 const availableAgents = ref<AgentVO[]>([])
 const availableKnowledgeBases = ref<KnowledgeBaseVO[]>([])
+
+// Model selection
+const modelSelectionMode = ref<'agent' | 'direct'>('agent')
+const textToImageModelSelectionMode = ref<'agent' | 'direct'>('agent')
+const activeCollapse = ref(['advanced'])
+
+// Watch selectedNode changes to update model selection mode automatically will be moved after selectedNode definition
+
+
+
+
 
 async function fetchPlugins() {
   try {
@@ -1810,11 +1933,14 @@ interface WorkflowTraceEvent {
 const debugHasRun = ref(false)
 const lastTrace = ref<WorkflowTraceEvent[]>([])
 
-const traceByNodeId = computed<Record<string, WorkflowTraceEvent>>(() => {
-  const map: Record<string, WorkflowTraceEvent> = {}
+const traceByNodeId = computed<Record<string, WorkflowTraceEvent[]>>(() => {
+  const map: Record<string, WorkflowTraceEvent[]> = {}
   for (const evt of lastTrace.value) {
     if (!evt?.nodeId) continue
-    map[evt.nodeId] = evt
+    if (!map[evt.nodeId]) {
+      map[evt.nodeId] = []
+    }
+    map[evt.nodeId].push(evt)
   }
   return map
 })
@@ -1916,6 +2042,12 @@ interface CanvasNode {
   prompt?: string
   llmOutputKey?: string
   pluginIds?: number[]
+  // direct model selection
+  modelProvider?: string
+  modelName?: string
+  modelTemperature?: number
+  modelMaxTokens?: number
+  modelTopP?: number
 
   // knowledgeRetrieval
   queryTemplate?: string
@@ -2003,6 +2135,8 @@ interface CanvasNode {
   // textToImage
   textToImagePrompt?: string
   textToImageAgentId?: number
+  textToImageModelProvider?: string
+  textToImageModelName?: string
   textToImageWidth?: number
   textToImageHeight?: number
   textToImageSteps?: number
@@ -2089,6 +2223,42 @@ const hasStart = computed(() => nodes.value.some(n => n.type === 'startNodeStart
 const hasEnd = computed(() => nodes.value.some(n => n.type === 'endNodeEnd'))
 
 const selectedNode = computed(() => nodes.value.find(n => n.id === selectedNodeId.value) || null)
+
+// Handle model selection mode change
+function onModelSelectionModeChange() {
+  // Clear the other selection when switching modes
+  if (modelSelectionMode.value === 'agent') {
+    if (selectedNode.value) {
+      selectedNode.value.modelProvider = undefined
+      selectedNode.value.modelName = undefined
+      selectedNode.value.modelTemperature = undefined
+      selectedNode.value.modelMaxTokens = undefined
+      selectedNode.value.modelTopP = undefined
+    }
+  } else {
+    if (selectedNode.value) {
+      selectedNode.value.llmAgentId = undefined
+    }
+  }
+}
+
+// Handle text-to-image model selection mode change
+function onTextToImageModelSelectionModeChange() {
+  // Clear the other selection when switching modes
+  if (textToImageModelSelectionMode.value === 'agent') {
+    if (selectedNode.value) {
+      selectedNode.value.textToImageModelProvider = undefined
+      selectedNode.value.textToImageModelName = undefined
+      selectedNode.value.textToImageWidth = undefined
+      selectedNode.value.textToImageHeight = undefined
+    }
+  } else {
+    if (selectedNode.value) {
+      selectedNode.value.textToImageAgentId = undefined
+    }
+  }
+}
+
 const hasSelection = computed(() => Boolean(selectedNodeId.value || selectedEdgeKey.value))
 
 const llmOutputVarName = computed(() => `vars.${selectedNode.value?.llmOutputKey || 'llmOutput'}`)
@@ -2103,6 +2273,25 @@ const parallelOutputVarName = computed(() => `vars.${selectedNode.value?.paralle
 const toolOutputVarName = computed(() => `vars.${selectedNode.value?.toolOutputVar || 'toolResult'}`)
 
 const textToImageOutputVarName = computed(() => `vars.${selectedNode.value?.textToImageOutputKey || 'imageResult'}`)
+
+// Watch selectedNode changes to update model selection mode automatically
+watch(selectedNode, (newNode) => {
+  if (newNode?.type === 'llmNodeState') {
+    // Determine the mode based on which fields are populated
+    if (newNode.modelProvider && newNode.modelName) {
+      modelSelectionMode.value = 'direct'
+    } else {
+      modelSelectionMode.value = 'agent'
+    }
+  } else if (newNode?.type === 'textToImageNodeState') {
+    // Determine the mode based on which fields are populated
+    if (newNode.textToImageModelProvider && newNode.textToImageModelName) {
+      textToImageModelSelectionMode.value = 'direct'
+    } else {
+      textToImageModelSelectionMode.value = 'agent'
+    }
+  }
+}, { immediate: true })
 
 const fileExtractionOutputVarName = computed(() => `vars.${selectedNode.value?.fileExtractionOutputKey || 'fileContent'}`)
 const questionClassificationOutputVarName = computed(() => `vars.${selectedNode.value?.questionClassificationOutputKey || 'classification'}`)
@@ -2241,7 +2430,6 @@ function completeConnect(toId: string) {
   }
   
   const fromNode = nodes.value.find(n => n.id === fromId)
-  const toNode = nodes.value.find(n => n.id === toId)
   
   if (edges.value.some(e => e.from === fromId && e.to === toId)) {
     ElMessage.warning('连接已存在')
@@ -2328,7 +2516,34 @@ function completeConnect(toId: string) {
       hoveredInputNodeId.value = null
       ElMessage.info('已取消连接')
     })
+  } else if (fromNode && fromNode.type === 'parallelNodeState') {
+    // 并行节点允许连接多个后续节点
+    edges.value = [...edges.value, { from: fromId, to: toId }]
+    connectingFromId.value = null
+    hoveredInputNodeId.value = null
+    ElMessage.success('节点连接成功')
+  } else if (fromNode && fromNode.type === 'loopNodeState') {
+    // 循环节点允许连接两个后续节点：一个后续节点和一个循环返回节点
+    const existingEdges = edges.value.filter(e => e.from === fromId)
+    if (existingEdges.length >= 2) {
+      ElMessage.warning('循环节点最多只能连接2个后续节点')
+      connectingFromId.value = null
+      hoveredInputNodeId.value = null
+      return
+    }
+    edges.value = [...edges.value, { from: fromId, to: toId }]
+    connectingFromId.value = null
+    hoveredInputNodeId.value = null
+    ElMessage.success('节点连接成功')
   } else {
+    // 其他节点只能连接一个后续节点
+    const existingEdges = edges.value.filter(e => e.from === fromId)
+    if (existingEdges.length > 0) {
+      ElMessage.warning('该节点只能连接一个后续节点')
+      connectingFromId.value = null
+      hoveredInputNodeId.value = null
+      return
+    }
     edges.value = [...edges.value, { from: fromId, to: toId }]
     connectingFromId.value = null
     hoveredInputNodeId.value = null
@@ -3045,6 +3260,10 @@ function buildGraphString() {
         base.prompt = n.prompt
         base.llmOutputKey = n.llmOutputKey || 'llmOutput'
         base.pluginIds = n.pluginIds
+        base.modelProvider = n.modelProvider
+        base.modelName = n.modelName
+        base.modelTemperature = n.modelTemperature
+        base.modelMaxTokens = n.modelMaxTokens
       }
       if (n.type === 'knowledgeRetrievalNodeState') {
         base.queryTemplate = n.queryTemplate
@@ -3109,6 +3328,9 @@ function buildGraphString() {
         base.textToImageHeight = n.textToImageHeight || 512
         base.textToImageSteps = n.textToImageSteps || 50
         base.textToImageOutputKey = n.textToImageOutputKey || 'imageResult'
+        base.textToImageAgentId = n.textToImageAgentId
+        base.textToImageModelProvider = n.textToImageModelProvider
+        base.textToImageModelName = n.textToImageModelName
       }
       if (n.type === 'fileExtractionNodeState') {
         base.fileExtractionInput = n.fileExtractionInput || '{{vars.file}}'
@@ -3233,6 +3455,9 @@ function applyGraphString(graphText: string) {
           node.textToImageHeight = n.textToImageHeight || 512
           node.textToImageSteps = n.textToImageSteps || 50
           node.textToImageOutputKey = n.textToImageOutputKey || 'imageResult'
+          node.textToImageAgentId = n.textToImageAgentId
+          node.textToImageModelProvider = n.textToImageModelProvider
+          node.textToImageModelName = n.textToImageModelName
         }
         if (type === 'fileExtractionNodeState') {
           node.fileExtractionInput = n.fileExtractionInput || '{{vars.file}}'
@@ -4234,6 +4459,13 @@ onMounted(() => {
   border: 1px solid var(--border-color);
   background: var(--bg-tertiary);
   color: var(--color-success);
+}
+
+.node-debug-count {
+  margin-left: 6px;
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: normal;
   font-size: var(--font-size-xs);
   white-space: nowrap;
 }

@@ -43,6 +43,8 @@ import org.springframework.util.StringUtils;
 
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -61,6 +63,9 @@ public class WorkflowServiceImpl implements WorkflowService {
     private final RagService ragService;
     private final PluginToolFactory pluginToolFactory;
     private final AgentService agentService;
+
+    // Thread local storage for workflow graph
+    private final ThreadLocal<WorkflowGraph> workflowGraphThreadLocal = new ThreadLocal<>();
 
     @Override
     @Transactional(rollbackFor = Exception.class)
@@ -177,6 +182,9 @@ public class WorkflowServiceImpl implements WorkflowService {
 
         WorkflowGraph graph = parseGraph(wf.getGraph());
         validateGraphBasic(wf.getGraph());
+        
+        // Set workflow graph to thread local for parallel node execution
+        workflowGraphThreadLocal.set(graph);
 
         Map<String, Object> inputs = request != null ? request.getInputs() : null;
         if (inputs == null)
@@ -193,6 +201,7 @@ public class WorkflowServiceImpl implements WorkflowService {
         Object finalOutput = null;
 
         Map<String, String> conditionNodeResults = new HashMap<>();
+        Set<String> executedNodeIds = new HashSet<>();
 
         for (WorkflowNode node : executionOrder) {
             String normalizedType = normalizeType(node.getType());
@@ -201,11 +210,17 @@ public class WorkflowServiceImpl implements WorkflowService {
             if (!shouldExecuteNode(node, graph, conditionNodeResults)) {
                 continue;
             }
+            
+            // Skip nodes that have already been executed (e.g., in loop body)
+            if (executedNodeIds.contains(node.getId())) {
+                continue;
+            }
 
             switch (normalizedType) {
                 case "start":
                     event = runStartNode(node, inputs);
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "knowledgeRetrieval":
                     event = runKnowledgeRetrievalNode(node, inputs, vars);
@@ -218,6 +233,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         }
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "textConcat":
                     event = runTextConcatenationNode(node, inputs, vars);
@@ -229,6 +245,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         }
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "variableAggregation":
                     event = runVariableAggregationNode(node, inputs, vars);
@@ -240,6 +257,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         }
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "variableUpdater":
                     event = runVariableUpdaterNode(node, inputs, vars);
@@ -251,6 +269,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         }
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "llm":
                     event = runLlmNode(node, inputs, vars);
@@ -263,11 +282,13 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put("llmOutput", text);
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "end":
                     event = runEndNode(node, vars);
                     nodeOutputs.put(node.getId(), event.getOutput());
                     finalOutput = event.getOutput();
+                    executedNodeIds.add(node.getId());
                     break;
                 case "textToImage":
                     event = runTextToImageNode(node, inputs, vars);
@@ -276,6 +297,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputKey, outMap.get("url"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "intelligentForm":
                     event = runIntelligentFormNode(node, inputs, vars);
@@ -284,6 +306,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputKey, outMap.get("formData"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "condition":
                     event = runConditionNode(node, inputs, vars);
@@ -298,6 +321,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         }
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "http":
                     event = runHttpNode(node, inputs, vars);
@@ -306,6 +330,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputKey, outMap.get("httpResponse"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "code":
                     event = runCodeNode(node, inputs, vars);
@@ -314,14 +339,16 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputKey, outMap.get("codeOutput"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "loop":
-                    event = runLoopNode(node, inputs, vars);
+                    event = runLoopNode(node, inputs, vars, trace, executedNodeIds);
                     if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
                         String outputKey = StringUtils.hasText(node.getLoopOutputKey()) ? node.getLoopOutputKey() : "loopOutput";
                         vars.put(outputKey, outMap.get("loopOutput"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "parallel":
                     event = runParallelNode(node, inputs, vars);
@@ -330,6 +357,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputKey, outMap.get("parallelOutput"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "manualCheck":
                     event = runManualCheckNode(node, inputs, vars);
@@ -337,6 +365,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put("manualCheckResult", outMap.get("manualCheckResult"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "reply":
                     event = runReplyNode(node, inputs, vars);
@@ -344,6 +373,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put("replyResult", outMap.get("replyResult"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "toolInvoke":
                     event = runToolInvokeNode(node, inputs, vars);
@@ -352,6 +382,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputVar, outMap.get("toolOutput"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "fileExtraction":
                     event = runFileExtractionNode(node, inputs, vars);
@@ -360,6 +391,7 @@ public class WorkflowServiceImpl implements WorkflowService {
                         vars.put(outputKey, outMap.get("fileContent"));
                     }
                     nodeOutputs.put(node.getId(), event.getOutput());
+                    executedNodeIds.add(node.getId());
                     break;
                 case "questionClassification":
                     event = runQuestionClassificationNode(node, inputs, vars);
@@ -466,38 +498,62 @@ public class WorkflowServiceImpl implements WorkflowService {
     private WorkflowTraceEvent runLlmNode(WorkflowNode llm, Map<String, Object> inputs, Map<String, Object> vars) {
         long started = Instant.now().toEpochMilli();
         try {
-            Long agentId = llm.getLlmAgentId();
             String template = StringUtils.hasText(llm.getPrompt()) ? llm.getPrompt() : "请回答：{{inputs.query}}";
-            
-            if (agentId == null) {
-                throw new BusinessException("未选择大模型智能体");
-            }
-            
             validateVariables(template, inputs, vars);
-            
             String promptText = renderTemplate(template, inputs, vars);
 
-            AgentTestRequest request = new AgentTestRequest();
-            request.setQuestion(promptText);
-            request.setRagConfig(new RagConfig());
+            Map<String, Object> outputData = new HashMap<>();
+            String reply;
+            long duration;
 
-            AgentTestResponse response = agentService.testAgent(agentId, request);
+            // Check if direct model selection is used
+            String modelProvider = llm.getModelProvider();
+            String modelName = llm.getModelName();
+            
+            if (StringUtils.hasText(modelProvider) && StringUtils.hasText(modelName)) {
+                // Direct model call
+                long modelStarted = Instant.now().toEpochMilli();
+                
+                // Use Spring AI ChatModel directly
+                Prompt prompt = new Prompt(new UserMessage(promptText));
+                ChatResponse chatResponse = chatModel.call(prompt);
+                reply = chatResponse.getResult().getOutput().toString();
+                
+                duration = Instant.now().toEpochMilli() - modelStarted;
+                
+                outputData.put("text", reply);
+                outputData.put("modelProvider", modelProvider);
+                outputData.put("modelName", modelName);
+                outputData.put("duration", duration);
+            } else {
+                // Fallback to agent-based call
+                Long agentId = llm.getLlmAgentId();
+                if (agentId == null) {
+                    throw new BusinessException("未选择大模型智能体或模型参数");
+                }
+                
+                AgentTestRequest request = new AgentTestRequest();
+                request.setQuestion(promptText);
+                request.setRagConfig(new RagConfig());
 
-            String reply = response.getReply();
+                AgentTestResponse response = agentService.testAgent(agentId, request);
+                reply = response.getReply();
+                duration = response.getElapsedMs();
+
+                outputData.put("text", reply);
+                outputData.put("agentId", agentId);
+                outputData.put("duration", duration);
+            }
 
             long finished = Instant.now().toEpochMilli();
-            Map<String, Object> outputData = new HashMap<>();
-            outputData.put("text", reply);
-            outputData.put("agentId", agentId);
-            outputData.put("duration", response.getElapsedMs());
-
+            
             return WorkflowTraceEvent.builder()
                     .nodeId(llm.getId())
                     .nodeType(llm.getType())
                     .status("success")
                     .startedAt(started)
                     .finishedAt(finished)
-                    .input(Map.of("agentId", agentId, "prompt", promptText))
+                    .input(Map.of("prompt", promptText))
                     .output(outputData)
                     .build();
         } catch (Exception e) {
@@ -1066,32 +1122,58 @@ public class WorkflowServiceImpl implements WorkflowService {
             validateVariables(promptTemplate, inputs, vars);
             
             String prompt = renderTemplate(promptTemplate, inputs, vars);
-            Long agentId = node.getTextToImageAgentId();
             String outputKey = StringUtils.hasText(node.getTextToImageOutputKey()) ? node.getTextToImageOutputKey() : "imageUrl";
 
             if (!StringUtils.hasText(prompt)) {
                 throw new BusinessException("文本转图片节点缺少提示词参数");
             }
 
-            if (agentId == null) {
-                throw new BusinessException("未选择文本转图片智能体");
+            // Check if direct model selection is used
+            String modelProvider = node.getTextToImageModelProvider();
+            String modelName = node.getTextToImageModelName();
+            Integer width = node.getTextToImageWidth();
+            Integer height = node.getTextToImageHeight();
+            
+            long duration;
+            String imageUrl;
+            Map<String, Object> out;
+            Long agentId = node.getTextToImageAgentId();
+            
+            if (StringUtils.hasText(modelProvider) && StringUtils.hasText(modelName)) {
+                // Direct model call
+                long modelStarted = Instant.now().toEpochMilli();
+                
+                // Use direct image generation API
+                imageUrl = generateImage(prompt, modelName, width, height);
+                
+                duration = Instant.now().toEpochMilli() - modelStarted;
+                
+                out = Map.of(outputKey, imageUrl, "url", imageUrl, "prompt", prompt, "modelProvider", modelProvider, "modelName", modelName, "duration", duration);
+            } else {
+                // Fallback to agent-based call
+                if (agentId == null) {
+                    throw new BusinessException("未选择文本转图片智能体或模型参数");
+                }
+
+                AgentTestRequest request = new AgentTestRequest();
+                request.setQuestion("请根据以下提示词生成图片: " + prompt);
+                request.setRagConfig(new RagConfig());
+
+                AgentTestResponse response = agentService.testAgent(agentId, request);
+                imageUrl = response.getReply();
+                duration = response.getElapsedMs();
+
+                out = Map.of(outputKey, imageUrl, "url", imageUrl, "prompt", prompt, "agentId", agentId, "duration", duration);
             }
 
-            AgentTestRequest request = new AgentTestRequest();
-            request.setQuestion("请根据以下提示词生成图片: " + prompt);
-            request.setRagConfig(new RagConfig());
-
-            AgentTestResponse response = agentService.testAgent(agentId, request);
-
             long finished = Instant.now().toEpochMilli();
-            Map<String, Object> out = Map.of(outputKey, response.getReply(), "url", response.getReply(), "prompt", prompt, "agentId", agentId, "duration", response.getElapsedMs());
             return WorkflowTraceEvent.builder()
                     .nodeId(node.getId())
                     .nodeType(node.getType())
                     .status("success")
                     .startedAt(started)
                     .finishedAt(finished)
-                    .input(Map.of("prompt", prompt, "agentId", agentId))
+                    .input(StringUtils.hasText(modelProvider) ? Map.of("prompt", prompt, "modelProvider", modelProvider, "modelName", modelName) : Map.of("prompt", prompt, "agentId", agentId))
                     .output(out)
                     .build();
         } catch (Exception e) {
@@ -1108,20 +1190,25 @@ public class WorkflowServiceImpl implements WorkflowService {
         }
     }
 
-    private String generateImage(String prompt, String model) {
+    private String generateImage(String prompt, String model, Integer width, Integer height) {
         try {
             String apiKey = System.getenv("AI_DASHSCOPE_API_KEY");
             if (!StringUtils.hasText(apiKey)) {
                 apiKey = "sk-88487044811e4a699b2d43907b369979";
             }
 
+            // Default size if not provided
+            int imgWidth = width != null ? width : 1024;
+            int imgHeight = height != null ? height : 1024;
+
             java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient();
             
             String requestBody = String.format(
-                "{\"model\":\"%s\",\"input\":{\"prompt\":\"%s\"},\"parameters\":{\"size\":\"1024*1024\"}}",
+                "{\"model\":\"%s\",\"input\":{\"prompt\":\"%s\"},\"parameters\":{\"size\":\"%d*%d\"}}",
                 model,
-                prompt.replace("\"", "\\\"")
-            );
+                prompt.replace("\"", "\\\""),
+                imgWidth,
+                imgHeight);
 
             java.net.http.HttpRequest request = java.net.http.HttpRequest.newBuilder()
                 .uri(java.net.URI.create("https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis/generation"))
@@ -1386,7 +1473,7 @@ public class WorkflowServiceImpl implements WorkflowService {
     }
 
     private WorkflowTraceEvent runLoopNode(WorkflowNode node, Map<String, Object> inputs,
-            Map<String, Object> vars) {
+            Map<String, Object> vars, List<WorkflowTraceEvent> trace, Set<String> executedNodeIds) {
         long started = Instant.now().toEpochMilli();
         try {
             String list = StringUtils.hasText(node.getLoopList()) ? renderTemplate(node.getLoopList(), inputs, vars) : "[]";
@@ -1394,11 +1481,307 @@ public class WorkflowServiceImpl implements WorkflowService {
             Integer maxIterations = node.getLoopMaxIterations() != null ? node.getLoopMaxIterations() : 100;
             String outputKey = StringUtils.hasText(node.getLoopOutputKey()) ? node.getLoopOutputKey() : "loopResults";
 
+            // Parse the list string into a JSON array
+            JsonNode listArray = objectMapper.readTree(list);
+            if (!listArray.isArray()) {
+                throw new BusinessException("Loop list must be a JSON array");
+            }
+
+            // Get the current workflow graph from thread local
+            WorkflowGraph graph = workflowGraphThreadLocal.get();
+            if (graph == null) {
+                throw new BusinessException("Workflow graph not found");
+            }
+
+            // Find all direct successor nodes of the loop node
+            List<WorkflowEdge> edges = graph.getEdges() != null ? graph.getEdges() : Collections.emptyList();
+            List<String> successorNodeIds = edges.stream()
+                    .filter(e -> e.getFrom().equals(node.getId()))
+                    .map(WorkflowEdge::getTo)
+                    .distinct()
+                    .collect(Collectors.toList());
+
+            // If there are no direct successors, return empty results
+            if (successorNodeIds.isEmpty()) {
+                Map<String, Object> result = new HashMap<>();
+                result.put("list", list);
+                result.put("iterationVar", iterationVar);
+                result.put("maxIterations", maxIterations);
+                result.put("results", List.of());
+
+                long finished = Instant.now().toEpochMilli();
+                Map<String, Object> out;
+                if ("loopResults".equals(outputKey)) {
+                    out = Map.of(outputKey, result);
+                } else {
+                    out = Map.of(outputKey, result, "loopResults", result);
+                }
+                return WorkflowTraceEvent.builder()
+                        .nodeId(node.getId())
+                        .nodeType(node.getType())
+                        .status("success")
+                        .startedAt(started)
+                        .finishedAt(finished)
+                        .input(Map.of("inputs", inputs, "vars", vars))
+                        .output(out)
+                        .build();
+            }
+
+            // Execute the loop iterations
+            List<Map<String, Object>> iterationResults = new ArrayList<>();
+            
+            // Determine actual iterations based on loopList and maxIterations
+            // If loopList is empty, use maxIterations as the iteration count
+            int actualIterations;
+            boolean isListBasedLoop = listArray.size() > 0;
+            
+            if (isListBasedLoop) {
+                // List-based loop - iterate over each item in the list
+                actualIterations = Math.min(listArray.size(), maxIterations);
+            } else {
+                // Count-based loop - iterate for the specified number of times
+                actualIterations = maxIterations;
+            }
+
+            // Determine loop body and return branch when there are exactly two successors
+            List<String> loopBodySuccessors = new ArrayList<>();
+            String loopReturnId = null;
+            
+            if (successorNodeIds.size() == 2) {
+                // When there are two successors, identify which is the loop body and which is the return branch
+                String successor1 = successorNodeIds.get(0);
+                String successor2 = successorNodeIds.get(1);
+                
+                // Get the current loop node ID
+                String loopNodeId = node.getId();
+                
+                // Create adjacency list for quick edge lookup
+                Map<String, List<String>> adjacencyList = graph.getEdges().stream()
+                        .collect(Collectors.groupingBy(WorkflowEdge::getFrom, 
+                                Collectors.mapping(WorkflowEdge::getTo, Collectors.toList())));
+                
+                // Check branch 1
+                List<WorkflowNode> subChain1 = findSubChain(graph, successor1);
+                boolean branch1IsLoop = false;
+                boolean branch1ContainsEndNode = false;
+                
+                // Check if branch 1 has any node pointing back to the loop node (indicating it's the loop body)
+                for (WorkflowNode chainNode : subChain1) {
+                    List<String> neighbors = adjacencyList.getOrDefault(chainNode.getId(), Collections.emptyList());
+                    if (neighbors.contains(loopNodeId)) {
+                        branch1IsLoop = true;
+                        break;
+                    }
+                    // Check if this node is an end node
+                    if ("end".equals(normalizeType(chainNode.getType()))) {
+                        branch1ContainsEndNode = true;
+                    }
+                }
+                
+                // Check branch 2
+                List<WorkflowNode> subChain2 = findSubChain(graph, successor2);
+                boolean branch2IsLoop = false;
+                boolean branch2ContainsEndNode = false;
+                
+                // Check if branch 2 has any node pointing back to the loop node (indicating it's the loop body)
+                for (WorkflowNode chainNode : subChain2) {
+                    List<String> neighbors = adjacencyList.getOrDefault(chainNode.getId(), Collections.emptyList());
+                    if (neighbors.contains(loopNodeId)) {
+                        branch2IsLoop = true;
+                        break;
+                    }
+                    // Check if this node is an end node
+                    if ("end".equals(normalizeType(chainNode.getType()))) {
+                        branch2ContainsEndNode = true;
+                    }
+                }
+                
+                // Improved loop body identification: 
+                // 1. Check which branch has nodes pointing back to the loop node (that should be the loop body)
+                // 2. If both or neither branch has such connections, check which branch contains the end node (that should be the return branch)
+                // 3. Fallback to node count if end node is not found
+                
+                // Determine loop body and return branch based on back edges and end nodes
+                if (branch1IsLoop && !branch2IsLoop) {
+                    // Branch 1 has back edge to loop node, so it's the loop body
+                    loopBodySuccessors.add(successor1);
+                    loopReturnId = successor2;
+                } else if (branch2IsLoop && !branch1IsLoop) {
+                    // Branch 2 has back edge to loop node, so it's the loop body
+                    loopBodySuccessors.add(successor2);
+                    loopReturnId = successor1;
+                } else if (branch1ContainsEndNode && !branch2ContainsEndNode) {
+                    // Branch 1 contains end node, so it's the return branch
+                    loopBodySuccessors.add(successor2);
+                    loopReturnId = successor1;
+                } else if (branch2ContainsEndNode && !branch1ContainsEndNode) {
+                    // Branch 2 contains end node, so it's the return branch
+                    loopBodySuccessors.add(successor1);
+                    loopReturnId = successor2;
+                } else {
+                    // Fallback to node count method if no clear distinction found
+                    if (subChain1.size() > subChain2.size()) {
+                        loopBodySuccessors.add(successor1);
+                        loopReturnId = successor2;
+                    } else {
+                        loopBodySuccessors.add(successor2);
+                        loopReturnId = successor1;
+                    }
+                }
+            } else {
+                // For other cases, check if successor contains end node
+                for (String successorId : successorNodeIds) {
+                    List<WorkflowNode> subChain = findSubChain(graph, successorId);
+                    for (WorkflowNode chainNode : subChain) {
+                        if ("end".equals(normalizeType(chainNode.getType()))) {
+                            // If chain contains end node, set end node as return branch
+                            loopReturnId = chainNode.getId();
+                            if (subChain.indexOf(chainNode) > 0) {
+                                // If there are nodes before end node, add successor to loop body
+                                loopBodySuccessors.add(successorId);
+                            }
+                            break;
+                        }
+                    }
+                    if (loopReturnId == null) {
+                        // No end node found, treat as loop body
+                        loopBodySuccessors.add(successorId);
+                    }
+                }
+            }
+
+            for (int i = 0; i < actualIterations; i++) {
+                // Get current item or iteration index
+                Object item;
+                if (isListBasedLoop) {
+                    JsonNode itemNode = listArray.get(i);
+                    item = objectMapper.treeToValue(itemNode, Object.class);
+                } else {
+                    // For count-based loop, use iteration index as the item value (start from 1)
+                    item = i + 1;
+                }
+
+                // Create a copy of vars for this iteration
+                Map<String, Object> iterationVars = new HashMap<>(vars);
+                // Add the iteration variable to the vars
+                iterationVars.put(iterationVar, item);
+
+                // Execute each sub-node chain for this iteration
+                Map<String, Object> iterationResult = new HashMap<>();
+                iterationResult.put("index", i);
+                iterationResult.put("item", item);
+                iterationResult.put("branchResults", new ArrayList<>());
+
+                for (String successorId : loopBodySuccessors) {
+                    // Create a copy of vars for this branch in this iteration
+                    Map<String, Object> branchVars = new HashMap<>(iterationVars);
+                    List<WorkflowTraceEvent> branchTrace = new ArrayList<>();
+
+                    // Execute the sub-node chain starting from the successor
+                    // Pass loopReturnId as endNodeId to exclude return branch from loop body execution
+                    List<WorkflowNode> subChain = findSubChain(graph, successorId, loopReturnId);
+                    boolean branchSuccess = true;
+
+                    for (WorkflowNode subNode : subChain) {
+                        // Skip execution if this is the return branch node
+                        if (loopReturnId != null && subNode.getId().equals(loopReturnId)) {
+                            continue;
+                        }
+                        WorkflowTraceEvent event = executeNode(subNode, inputs, branchVars, branchTrace);
+                        // Add to executed nodes to prevent duplicate execution
+                        executedNodeIds.add(subNode.getId());
+                        if ("error".equals(event.getStatus())) {
+                            branchSuccess = false;
+                            break;
+                        }
+                    }
+
+                    Map<String, Object> branchResult = new HashMap<>();
+                    branchResult.put("nodeId", successorId);
+                    branchResult.put("success", branchSuccess);
+                    branchResult.put("vars", new HashMap<>(branchVars));
+                    branchResult.put("trace", branchTrace);
+
+                    // Add branch result to iteration result
+                    ((List<Map<String, Object>>) iterationResult.get("branchResults")).add(branchResult);
+
+                    // Add branch trace events to global trace
+                    if (trace != null) {
+                        trace.addAll(branchTrace);
+                    }
+
+                    // If this is the last branch, merge its vars into the iteration vars
+                    if (successorId.equals(successorNodeIds.get(successorNodeIds.size() - 1))) {
+                        iterationVars.putAll(branchVars);
+                    }
+                }
+
+                iterationResults.add(iterationResult);
+            }
+            
+            // Execute the return branch once after all iterations are complete
+            if (loopReturnId != null) {
+                // Start with the original vars, then merge in the last iteration's vars if available
+                Map<String, Object> returnBranchVars = new HashMap<>(vars);
+                
+                // If there were iterations, use the variables from the last iteration
+                if (!iterationResults.isEmpty()) {
+                    Map<String, Object> lastIterationResult = iterationResults.get(iterationResults.size() - 1);
+                    List<Map<String, Object>> branchResults = (List<Map<String, Object>>) lastIterationResult.get("branchResults");
+                    if (!branchResults.isEmpty()) {
+                        Map<String, Object> lastBranchResult = branchResults.get(branchResults.size() - 1);
+                        Map<String, Object> lastBranchVars = (Map<String, Object>) lastBranchResult.get("vars");
+                        if (lastBranchVars != null) {
+                            // Merge last iteration's variables into return branch vars
+                            returnBranchVars.putAll(lastBranchVars);
+                        }
+                    }
+                }
+                
+                List<WorkflowTraceEvent> returnBranchTrace = new ArrayList<>();
+                
+                List<WorkflowNode> returnChain = findSubChain(graph, loopReturnId);
+                boolean returnBranchSuccess = true;
+                
+                for (WorkflowNode subNode : returnChain) {
+                    WorkflowTraceEvent event = executeNode(subNode, inputs, returnBranchVars, returnBranchTrace);
+                    // Add to executed nodes to prevent duplicate execution
+                    executedNodeIds.add(subNode.getId());
+                    if ("error".equals(event.getStatus())) {
+                        returnBranchSuccess = false;
+                        break;
+                    }
+                }
+                
+                // Merge the return branch vars into global vars
+                vars.putAll(returnBranchVars);
+                
+                // Add return branch trace events to global trace
+                if (trace != null) {
+                    trace.addAll(returnBranchTrace);
+                }
+            }
+
+            // Merge the last iteration's vars into global vars
+            if (!iterationResults.isEmpty()) {
+                Map<String, Object> lastIterationResult = iterationResults.get(iterationResults.size() - 1);
+                List<Map<String, Object>> branchResults = (List<Map<String, Object>>) lastIterationResult.get("branchResults");
+                if (!branchResults.isEmpty()) {
+                    Map<String, Object> lastBranchResult = branchResults.get(branchResults.size() - 1);
+                    Map<String, Object> lastBranchVars = (Map<String, Object>) lastBranchResult.get("vars");
+                    if (lastBranchVars != null) {
+                        vars.putAll(lastBranchVars);
+                    }
+                }
+            }
+
+            // Build the final result
             Map<String, Object> result = new HashMap<>();
             result.put("list", list);
             result.put("iterationVar", iterationVar);
             result.put("maxIterations", maxIterations);
-            result.put("results", List.of());
+            result.put("actualIterations", actualIterations);
+            result.put("results", iterationResults);
 
             long finished = Instant.now().toEpochMilli();
             Map<String, Object> out;
@@ -1437,9 +1820,96 @@ public class WorkflowServiceImpl implements WorkflowService {
             String calls = StringUtils.hasText(node.getParallelCalls()) ? node.getParallelCalls() : "[]";
             String outputKey = StringUtils.hasText(node.getParallelOutputKey()) ? node.getParallelOutputKey() : "parallelResults";
 
+            // Get the current workflow graph from thread local
+            WorkflowGraph graph = workflowGraphThreadLocal.get();
+            if (graph == null) {
+                throw new BusinessException("Workflow graph not found");
+            }
+
+            // Find all direct successor nodes of the parallel node
+            List<WorkflowEdge> edges = graph.getEdges() != null ? graph.getEdges() : Collections.emptyList();
+            List<String> successorNodeIds = edges.stream()
+                    .filter(e -> e.getFrom().equals(node.getId()))
+                    .map(WorkflowEdge::getTo)
+                    .distinct()
+                    .collect(Collectors.toList());
+
+            // If there are no direct successors, return empty results
+            if (successorNodeIds.isEmpty()) {
+                Map<String, Object> result = new HashMap<>();
+                result.put("calls", calls);
+                result.put("results", List.of());
+                long finished = Instant.now().toEpochMilli();
+                Map<String, Object> out = Map.of(outputKey, result);
+                return WorkflowTraceEvent.builder()
+                        .nodeId(node.getId())
+                        .nodeType(node.getType())
+                        .status("success")
+                        .startedAt(started)
+                        .finishedAt(finished)
+                        .input(Map.of("inputs", inputs, "vars", vars))
+                        .output(out)
+                        .build();
+            }
+
+            // Execute each sub-node chain in parallel
+            List<CompletableFuture<Map<String, Object>>> futures = new ArrayList<>();
+            for (String successorId : successorNodeIds) {
+                CompletableFuture<Map<String, Object>> future = CompletableFuture.supplyAsync(() -> {
+                    try {
+                        // Create a copy of vars for each parallel branch
+                        Map<String, Object> branchVars = new HashMap<>(vars);
+                        
+                        // Execute the sub-node chain starting from the successor
+                        List<WorkflowNode> subChain = findSubChain(graph, successorId);
+                        List<WorkflowTraceEvent> branchTrace = new ArrayList<>();
+                        Map<String, Object> branchResult = new HashMap<>();
+                        
+                        for (WorkflowNode subNode : subChain) {
+                            WorkflowTraceEvent event = executeNode(subNode, inputs, branchVars, branchTrace);
+                            if ("error".equals(event.getStatus())) {
+                                throw new BusinessException("Branch execution failed: " + event.getError());
+                            }
+                        }
+                        
+                        // Return the final state of vars from this branch
+                        branchResult.put("nodeId", successorId);
+                        branchResult.put("vars", new HashMap<>(branchVars));
+                        branchResult.put("trace", branchTrace);
+                        return branchResult;
+                    } catch (Exception e) {
+                        throw new CompletionException(e);
+                    }
+                });
+                futures.add(future);
+            }
+
+            // Wait for all parallel branches to complete and collect results
+            List<Map<String, Object>> results = futures.stream()
+                    .map(CompletableFuture::join)
+                    .collect(Collectors.toList());
+
+            // Merge the results from all branches into global vars
+            // Use the last branch's vars as the base, then merge others
+            for (int i = results.size() - 1; i >= 0; i--) {
+                Map<String, Object> branchResult = results.get(i);
+                Map<String, Object> branchVars = (Map<String, Object>) branchResult.get("vars");
+                if (branchVars != null) {
+                    // Merge branch vars into global vars
+                    for (Map.Entry<String, Object> entry : branchVars.entrySet()) {
+                        // Only merge if the variable doesn't already exist in global vars
+                        // or if it's the last branch (we prioritize the last branch's results)
+                        if (!vars.containsKey(entry.getKey()) || i == results.size() - 1) {
+                            vars.put(entry.getKey(), entry.getValue());
+                        }
+                    }
+                }
+            }
+
+            // Build the final result
             Map<String, Object> result = new HashMap<>();
             result.put("calls", calls);
-            result.put("results", List.of());
+            result.put("results", results);
 
             long finished = Instant.now().toEpochMilli();
             Map<String, Object> out = Map.of(outputKey, result);
@@ -1451,6 +1921,18 @@ public class WorkflowServiceImpl implements WorkflowService {
                     .finishedAt(finished)
                     .input(Map.of("inputs", inputs, "vars", vars))
                     .output(out)
+                    .build();
+        } catch (CompletionException e) {
+            Throwable cause = e.getCause();
+            long finished = Instant.now().toEpochMilli();
+            return WorkflowTraceEvent.builder()
+                    .nodeId(node.getId())
+                    .nodeType(node.getType())
+                    .status("error")
+                    .startedAt(started)
+                    .finishedAt(finished)
+                    .input(Map.of("inputs", inputs, "vars", vars))
+                    .error(cause.getMessage() != null ? cause.getMessage() : cause.toString())
                     .build();
         } catch (Exception e) {
             long finished = Instant.now().toEpochMilli();
@@ -1464,6 +1946,256 @@ public class WorkflowServiceImpl implements WorkflowService {
                     .error(e.getMessage() != null ? e.getMessage() : e.toString())
                     .build();
         }
+    }
+
+    /**
+     * Finds the sub-chain of nodes starting from the given node ID, following the workflow edges
+     */
+    private List<WorkflowNode> findSubChain(WorkflowGraph graph, String startNodeId) {
+        return findSubChain(graph, startNodeId, null);
+    }
+    
+    private List<WorkflowNode> findSubChain(WorkflowGraph graph, String startNodeId, String endNodeId) {
+        Map<String, WorkflowNode> nodeMap = graph.getNodes().stream()
+                .collect(Collectors.toMap(WorkflowNode::getId, n -> n));
+        
+        // Create adjacency list
+        Map<String, List<String>> adjacencyList = graph.getEdges().stream()
+                .collect(Collectors.groupingBy(WorkflowEdge::getFrom, 
+                        Collectors.mapping(WorkflowEdge::getTo, Collectors.toList())));
+        
+        // Create reverse adjacency list for topological sorting
+        Map<String, List<String>> reverseAdjacencyList = graph.getEdges().stream()
+                .collect(Collectors.groupingBy(WorkflowEdge::getTo, 
+                        Collectors.mapping(WorkflowEdge::getFrom, Collectors.toList())));
+        
+        // Calculate in-degree for each node
+        Map<String, Integer> inDegree = new HashMap<>();
+        for (WorkflowNode node : graph.getNodes()) {
+            inDegree.put(node.getId(), 0);
+        }
+        
+        for (WorkflowEdge edge : graph.getEdges()) {
+            inDegree.put(edge.getTo(), inDegree.getOrDefault(edge.getTo(), 0) + 1);
+        }
+        
+        // Find all nodes in the sub-chain starting from startNodeId
+        Set<String> subChainNodeIds = new HashSet<>();
+        Deque<String> queue = new ArrayDeque<>();
+        queue.offer(startNodeId);
+        subChainNodeIds.add(startNodeId);
+        
+        // First BFS to find all nodes in the sub-chain
+        while (!queue.isEmpty()) {
+            String currentId = queue.poll();
+            List<String> neighbors = adjacencyList.getOrDefault(currentId, Collections.emptyList());
+            for (String neighborId : neighbors) {
+                if (!subChainNodeIds.contains(neighborId)) {
+                    subChainNodeIds.add(neighborId);
+                    queue.offer(neighborId);
+                }
+            }
+        }
+        
+        // Create a subgraph containing only the nodes in the sub-chain
+        List<WorkflowEdge> subEdges = graph.getEdges().stream()
+                .filter(e -> subChainNodeIds.contains(e.getFrom()) && subChainNodeIds.contains(e.getTo()))
+                .collect(Collectors.toList());
+        
+        // Calculate in-degree for the subgraph
+        Map<String, Integer> subInDegree = new HashMap<>();
+        for (String nodeId : subChainNodeIds) {
+            subInDegree.put(nodeId, 0);
+        }
+        
+        for (WorkflowEdge edge : subEdges) {
+            subInDegree.put(edge.getTo(), subInDegree.getOrDefault(edge.getTo(), 0) + 1);
+        }
+        
+        // Perform topological sort on the subgraph
+        Deque<String> topoQueue = new ArrayDeque<>();
+        // Set in-degree of start node to 0 to ensure it's processed first
+        subInDegree.put(startNodeId, 0);
+        
+        // Add nodes with in-degree 0 to the queue
+        for (Map.Entry<String, Integer> entry : subInDegree.entrySet()) {
+            if (entry.getValue() == 0) {
+                topoQueue.offer(entry.getKey());
+            }
+        }
+        
+        List<WorkflowNode> subChain = new ArrayList<>();
+        while (!topoQueue.isEmpty()) {
+            String currentId = topoQueue.poll();
+            
+            // Check if current node is the end node (if specified)
+            if (endNodeId != null && currentId.equals(endNodeId)) {
+                // Add end node to the chain but don't process its neighbors
+                subChain.add(nodeMap.get(currentId));
+                break;
+            }
+            
+            subChain.add(nodeMap.get(currentId));
+            
+            // Get neighbors in the original adjacency list
+            List<String> neighbors = adjacencyList.getOrDefault(currentId, Collections.emptyList());
+            for (String neighborId : neighbors) {
+                // Only process neighbors that are in the sub-chain
+                if (subChainNodeIds.contains(neighborId)) {
+                    // Check if neighbor is the end node
+                    if (endNodeId != null && neighborId.equals(endNodeId)) {
+                        // Add end node to queue but don't decrease in-degree (will be processed next)
+                        topoQueue.offer(neighborId);
+                        continue;
+                    }
+                    
+                    // Decrease in-degree
+                    int newDegree = subInDegree.get(neighborId) - 1;
+                    subInDegree.put(neighborId, newDegree);
+                    
+                    // If in-degree becomes 0, add to queue
+                    if (newDegree == 0) {
+                        topoQueue.offer(neighborId);
+                    }
+                }
+            }
+        }
+        
+        return subChain;
+    }
+    
+    /**
+     * Executes a single node and returns the trace event
+     */
+    private WorkflowTraceEvent executeNode(WorkflowNode node, Map<String, Object> inputs, 
+            Map<String, Object> vars, List<WorkflowTraceEvent> trace) {
+        String normalizedType = normalizeType(node.getType());
+        WorkflowTraceEvent event;
+        
+        switch (normalizedType) {
+            case "knowledgeRetrieval":
+                event = runKnowledgeRetrievalNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    for (Map.Entry<?, ?> e : outMap.entrySet()) {
+                        if (e.getKey() != null) {
+                            vars.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                }
+                break;
+            case "textConcat":
+                event = runTextConcatenationNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    for (Map.Entry<?, ?> e : outMap.entrySet()) {
+                        if (e.getKey() != null) {
+                            vars.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                }
+                break;
+            case "variableAggregation":
+                event = runVariableAggregationNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    for (Map.Entry<?, ?> e : outMap.entrySet()) {
+                        if (e.getKey() != null) {
+                            vars.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                }
+                break;
+            case "variableUpdater":
+                event = runVariableUpdaterNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    for (Map.Entry<?, ?> e : outMap.entrySet()) {
+                        if (e.getKey() != null) {
+                            vars.put(String.valueOf(e.getKey()), e.getValue());
+                        }
+                    }
+                }
+                break;
+            case "llm":
+                event = runLlmNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getLlmOutputKey()) ? node.getLlmOutputKey() : "llmOutput";
+                    Object text = outMap.get("text");
+                    vars.put(outputKey, text);
+                    vars.put("llmOutput", text);
+                }
+                break;
+            case "http":
+                event = runHttpNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getHttpOutputKey()) ? node.getHttpOutputKey() : "httpResponse";
+                    vars.put(outputKey, outMap.get("httpResponse"));
+                }
+                break;
+            case "code":
+                event = runCodeNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getCodeOutputKey()) ? node.getCodeOutputKey() : "codeResult";
+                    vars.put(outputKey, outMap.get("codeResult"));
+                }
+                break;
+            case "extractor":
+                event = runExtractorNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getExtractorOutputKey()) ? node.getExtractorOutputKey() : "extractedData";
+                    vars.put(outputKey, outMap.get("extractedData"));
+                }
+                break;
+            case "end":
+                event = runEndNode(node, vars);
+                break;
+            case "textToImage":
+                event = runTextToImageNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getTextToImageOutputKey()) ? node.getTextToImageOutputKey() : "imageUrl";
+                    vars.put(outputKey, outMap.get("url"));
+                }
+                break;
+            case "intelligentForm":
+                event = runIntelligentFormNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getIntelligentFormOutputKey()) ? node.getIntelligentFormOutputKey() : "formData";
+                    vars.put(outputKey, outMap.get("formData"));
+                }
+                break;
+            case "manualCheck":
+                event = runManualCheckNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    vars.put("manualCheckResult", outMap.get("manualCheckResult"));
+                }
+                break;
+            case "reply":
+                event = runReplyNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    vars.put("replyResult", outMap.get("replyResult"));
+                }
+                break;
+            case "toolInvoke":
+                event = runToolInvokeNode(node, inputs, vars);
+                if ("success".equals(event.getStatus()) && event.getOutput() instanceof Map<?, ?> outMap) {
+                    String outputKey = StringUtils.hasText(node.getToolOutputVar()) ? node.getToolOutputVar() : "toolOutput";
+                    vars.put(outputKey, outMap.get("toolOutput"));
+                }
+                break;
+            default:
+                event = WorkflowTraceEvent.builder()
+                        .nodeId(node.getId())
+                        .nodeType(node.getType())
+                        .status("error")
+                        .startedAt(Instant.now().toEpochMilli())
+                        .finishedAt(Instant.now().toEpochMilli())
+                        .input(Map.of("inputs", inputs, "vars", vars))
+                        .error("Unsupported node type: " + node.getType())
+                        .build();
+        }
+        
+        if (trace != null) {
+            trace.add(event);
+        }
+        
+        return event;
     }
 
     private WorkflowTraceEvent runManualCheckNode(WorkflowNode node, Map<String, Object> inputs,
